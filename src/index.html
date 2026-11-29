@@ -293,6 +293,12 @@
         ::-webkit-scrollbar-thumb:hover {
             background: var(--accent);
         }
+
+
+        .grid-canvas {
+            width: 100%;
+            height: 800px;
+        }
     </style>
 </head>
 
@@ -343,12 +349,55 @@
         <canvas class="color-grad"></canvas>
         <canvas class="color-grad"></canvas>
         <canvas class="color-grad"></canvas>
-    </section>
+        </section>
 
+    
     <section class="showcase">
         <h2>Example shaders</h2>
 
         <div class="cards">
+
+            <div id="texture-ripple"
+                 class="project-card">
+                <canvas class="project-canvas"></canvas>
+                <div class="card-content">
+                    <button data-shader="textureRipple"
+                            class="copy-btn">
+                        Copy Shader
+                    </button>
+                    <h3>Texture ripple</h3>
+                    <p></p>
+                </div>
+            </div>
+
+            
+            <div id="grid-example"
+                 class="project-card">
+                <canvas class="grid-canvas"></canvas>
+                <div class="card-content">
+                    <button data-shader="grid"
+                            class="copy-btn">
+                        Copy Shader
+                    </button>
+                    <h3>Grid</h3>
+                    <p></p>
+                </div>
+            </div>
+
+            
+            <div id="domain-warping-shader"
+                 class="project-card">
+                <canvas class="project-canvas"></canvas>
+                <div class="card-content">
+                    <button data-shader="domainWarpingShader"
+                            class="copy-btn">
+                        Copy Shader
+                    </button>
+                    <h3>Domain warping</h3>
+                    <p></p>
+                </div>
+            </div>
+
             <div id="color-gradient"
                  class="project-card">
                 <canvas class="project-canvas"></canvas>
@@ -419,30 +468,7 @@
                     <p></p>
                 </div>
             </div>
-            <div id="domain-warping-shader"
-                 class="project-card">
-                <canvas class="project-canvas"></canvas>
-                <div class="card-content">
-                    <button data-shader="domainWarpingShader"
-                            class="copy-btn">
-                        Copy Shader
-                    </button>
-                    <h3>Domain warping</h3>
-                    <p></p>
-                </div>
-            </div>
-            <div id="texture-ripple"
-                 class="project-card">
-                <canvas class="project-canvas"></canvas>
-                <div class="card-content">
-                    <button data-shader="textureRipple"
-                            class="copy-btn">
-                        Copy Shader
-                    </button>
-                    <h3>Texture ripple</h3>
-                    <p></p>
-                </div>
-            </div>
+
         </div>
     </section>
 

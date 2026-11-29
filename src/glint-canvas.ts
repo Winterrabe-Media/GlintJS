@@ -47,6 +47,74 @@ export type Uniform = {
     value: number | boolean | Vector2
 }
 
+export interface TrailOptions {
+    /** Name of the `uniform sampler2D` in the fragment shader. Default "uTrail".
+     *  The texture size is also provided as `uniform vec2 <name>Resolution`.
+     *
+     *  Channels: `.r` is the trail (0..1). `.ba` is a flow map, the pointer velocity
+     *  that was painted there, signed and ready to use: `texture(uTrail, st).ba`
+     *  (length 1 = one canvas height per second). `.g` is internal.
+     *
+     *  The flow map needs a float render target. Where the device has none, the trail
+     *  falls back to 8 bit and `.ba` stays zero. */
+    name?: string
+    /** Texture size relative to the canvas. Default 0.25. The texture is smooth
+     *  (linear filtering, soft brush) and spans the whole canvas in 0..1, so sample it
+     *  with `gl_FragCoord.xy / uResolution.xy`. Pixelating and the like is up to the
+     *  shader, e.g. by sampling at the center of a grid cell. */
+    scale?: number
+    /** Fixed texture size in texels instead of `scale`. */
+    size?: Vector2
+    /** Fade-out per second (2 = the trail lives for about 0.5 s). Default 2 */
+    fade?: number
+    /** Brush radius in CSS pixels, falling off softly towards its edge. Default 40 */
+    radius?: number
+    /** Skip the trail on mobile devices. Default: true */
+    disableOnMobile?: boolean
+}
+
+/** Texture format of the trail pass */
+interface TrailFormat {
+    internalFormat: number
+    type: number
+    /** Float targets store signed values, which the flow map needs */
+    float: boolean
+}
+
+interface TrailPass {
+    name: string
+    width: number
+    height: number
+    fade: number
+    radius: number
+    /** Texture size relative to the canvas, null for a fixed size */
+    scale: number | null
+    format: TrailFormat
+    program: WebGLProgram
+    vertexShader: WebGLShader
+    fragmentShader: WebGLShader
+    textures: [WebGLTexture, WebGLTexture]
+    fbos: [WebGLFramebuffer, WebGLFramebuffer]
+    /** Index of the texture written last (the one the main pass reads) */
+    read: number
+    unit: number
+    uniforms: {
+        prev: WebGLUniformLocation
+        resolution: WebGLUniformLocation
+        scale: WebGLUniformLocation
+        mouse: WebGLUniformLocation
+        mouseOld: WebGLUniformLocation
+        mouseOlder: WebGLUniformLocation
+        velocity: WebGLUniformLocation
+        flowEnabled: WebGLUniformLocation
+        fade: WebGLUniformLocation
+        radius: WebGLUniformLocation
+    }
+    /** Locations in the main program */
+    samplerLocation: WebGLUniformLocation | null
+    resolutionLocation: WebGLUniformLocation | null
+}
+
 /** WebGL context version. `"auto"` prefers WebGL 2 and falls back to WebGL 1. */
 export type WebGLVersion = "webgl" | "webgl2" | "auto";
 
@@ -123,6 +191,8 @@ export interface ICanvasOptions {
     scaleModifier?: Vector2,
     /** Default is -1 */
     zIndex?: number,
+    /** Optional ping-pong trail pass. See {@link TrailOptions}. */
+    trail?: TrailOptions,
     /** Override the pulse easing function. Default is `easeInOutQuart`.
      * See https://easings.net for more.
      */
@@ -161,8 +231,19 @@ export class GlintCanvas {
 
     private clickTimer = 0.0;
     private pulseSpeed = 1.0;
-    private mousePosition = new Vector2(-9999, -9999);
 
+    private mousePosition = new Vector2(-9999, -9999);
+    private trailPass: TrailPass | null = null;
+    /** Empty texture bound to the trail sampler while the trail is disabled, so the
+     *  shader reads "no trail, no flow" instead of whatever sits on texture unit 0. */
+    private trailPlaceholder: {
+        texture: WebGLTexture
+        unit: number
+        samplerLocation: WebGLUniformLocation | null
+        resolutionLocation: WebGLUniformLocation | null
+    } | null = null;
+    private mousePrev = new Vector2(-9999, -9999);
+    private mousePrevPrev = new Vector2(-9999, -9999);
     /**
      * Viewport position of the pointer, shared by all instances. There is only one
      * physical pointer, and every instance needs to know where it is even while it is
@@ -342,6 +423,7 @@ export class GlintCanvas {
             }
         }
         this.initTextures(shaderProgram);
+        this.initTrail(shaderProgram);
 
         if (this.targetElement) {
             this.targetElement.style.position = "relative";
@@ -456,6 +538,7 @@ export class GlintCanvas {
 
         if (this.gl) {
             this.deleteTextures();
+            this.deleteTrail();
 
             if (this.positionBuffer) {
                 this.gl.deleteBuffer(this.positionBuffer);
@@ -618,6 +701,7 @@ export class GlintCanvas {
         }
 
         this.projectPointer();
+        this.runTrailPass(delta);
 
         const numComponents = 2;
         const type = this.gl.FLOAT;
@@ -668,6 +752,124 @@ export class GlintCanvas {
         const offset = 0;
         const vertexCount = 4;
         this.gl.drawArrays(this.gl.TRIANGLE_STRIP, offset, vertexCount);
+    }
+
+    private runTrailPass(deltaMs: number): void {
+        if (!this.trailPass) return;
+        const gl = this.gl as WebGLRenderingContext;
+        const cw = this.canvas.width;
+        const ch = this.canvas.height;
+        if (cw === 0 || ch === 0) return;
+
+        this.fitTrailToCanvas(this.trailPass);
+        const write = 1 - this.trailPass.read;
+
+        // In the trail pass uResolution is the trail texture, as it is the render target.
+        // Mouse and radius are scaled from canvas pixels to that resolution.
+        const sx = this.trailPass.width / cw;
+        const sy = this.trailPass.height / ch;
+        const toTrail = (p: Vector2) => p.isOutOfBounds() ? p : new Vector2(p.x * sx, p.y * sy);
+
+        // The last three pointer positions. The shader draws a quadratic Bezier from the
+        // midpoint of older/old to the midpoint of old/cur with old as control point, so
+        // consecutive frames join without a kink.
+        let cur = toTrail(this.mousePosition);
+        let old = toTrail(this.mousePrev);
+        let older = toTrail(this.mousePrevPrev);
+        // Never draw from/to (-9999, -9999): collapse the missing points onto the known ones.
+        // On leaving, cur falls back to old, which finishes the pending half segment.
+        const oldMissing = old.isOutOfBounds();
+        if (cur.isOutOfBounds()) cur = old;
+        if (oldMissing) old = cur;
+        // A gap in the history also invalidates everything before it
+        if (oldMissing || older.isOutOfBounds()) older = old;
+
+        // Pointer velocity for the flow map in canvas heights per second, at most length 1
+        const velocity = new Vector2(0, 0);
+        const seconds = Math.min(deltaMs, 100) / 1000;
+        if (seconds > 0 && !this.mousePosition.isOutOfBounds() && !this.mousePrev.isOutOfBounds()) {
+            velocity.x = (this.mousePosition.x - this.mousePrev.x) / ch / seconds;
+            velocity.y = (this.mousePosition.y - this.mousePrev.y) / ch / seconds;
+            const speed = velocity.magnitude();
+            if (speed > 1) {
+                velocity.x /= speed;
+                velocity.y /= speed;
+            }
+        }
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.trailPass.fbos[write]);
+        gl.viewport(0, 0, this.trailPass.width, this.trailPass.height);
+        gl.useProgram(this.trailPass.program);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.enableVertexAttribArray(0);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.trailPass.textures[this.trailPass.read]);
+        gl.uniform1i(this.trailPass.uniforms.prev, 0);
+        gl.uniform3f(this.trailPass.uniforms.resolution, this.trailPass.width, this.trailPass.height, 1.0);
+        gl.uniform2f(this.trailPass.uniforms.scale, this.scale.x, this.scale.y);
+        gl.uniform2f(this.trailPass.uniforms.mouse, cur.x, cur.y);
+        gl.uniform2f(this.trailPass.uniforms.mouseOld, old.x, old.y);
+        gl.uniform2f(this.trailPass.uniforms.mouseOlder, older.x, older.y);
+        gl.uniform2f(this.trailPass.uniforms.velocity, velocity.x, velocity.y);
+        gl.uniform1f(this.trailPass.uniforms.flowEnabled, this.trailPass.format.float ? 1 : 0);
+        // At least 1/255, otherwise the value never reaches zero in the 8-bit texture
+        gl.uniform1f(this.trailPass.uniforms.fade, this.trailPass.fade * (deltaMs / 1000));
+        gl.uniform1f(this.trailPass.uniforms.radius, this.trailPass.radius * this.dpr * sy);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+
+        this.trailPass.read = write;
+        this.mousePrevPrev = this.mousePrev;
+        this.mousePrev = Vector2.from(this.mousePosition);
+    }
+
+    /** Keeps a canvas-relative trail texture in sync with the canvas size. Resizing clears the trail. */
+    /** Half float where the context can render to it, 8 bit otherwise. */
+    private pickTrailFormat(): TrailFormat {
+        const gl = this.gl as WebGLRenderingContext;
+
+        if (this.activeVersion === "webgl2") {
+            const gl2 = this.gl as WebGL2RenderingContext;
+            // Either extension makes RGBA16F renderable. Half float is plenty for a trail
+            // and, unlike RGBA32F, can be filtered linearly without another extension.
+            if (gl2.getExtension("EXT_color_buffer_float") || gl2.getExtension("EXT_color_buffer_half_float")) {
+                return { internalFormat: gl2.RGBA16F, type: gl2.HALF_FLOAT, float: true };
+            }
+        } else {
+            const halfFloat = gl.getExtension("OES_texture_half_float");
+            if (halfFloat && gl.getExtension("OES_texture_half_float_linear")) {
+                // Not exposed everywhere although rendering works, initTrail checks the framebuffer
+                gl.getExtension("EXT_color_buffer_half_float");
+                return { internalFormat: gl.RGBA, type: halfFloat.HALF_FLOAT_OES, float: true };
+            }
+        }
+
+        return { internalFormat: gl.RGBA, type: gl.UNSIGNED_BYTE, float: false };
+    }
+
+    private fitTrailToCanvas(trailPass: TrailPass): void {
+        if (this.trailPass.scale === null) return;
+        const gl = this.gl as WebGLRenderingContext;
+
+        const max = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+        const width = Math.min(max, Math.max(1, Math.round(this.canvas.width * this.trailPass.scale)));
+        const height = Math.min(max, Math.max(1, Math.round(this.canvas.height * this.trailPass.scale)));
+        if (width === this.trailPass.width && height === this.trailPass.height) return;
+
+        gl.activeTexture(gl.TEXTURE0);
+        for (const texture of this.trailPass.textures) {
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, this.trailPass.format.internalFormat, width, height, 0, gl.RGBA, this.trailPass.format.type, null);
+        }
+        this.trailPass.width = width;
+        this.trailPass.height = height;
+        this.mousePrev.moveOutofBounds();
+        this.mousePrevPrev.moveOutofBounds();
     }
 
     public setCustomUniform(uniform: Uniform): void {
@@ -771,6 +973,114 @@ export class GlintCanvas {
 
             this.resolveTextureSource(slot);
         });
+    }
+
+    private initTrail(mainProgram: WebGLProgram): void {
+        const options = this.options.trail;
+        if (!options) return;
+
+        const gl = this.gl as WebGLRenderingContext;
+        const unit = this.textures.length;
+        const maxUnits = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) as number;
+        if (unit >= maxUnits) {
+            throw new Error("GlintCanvas: no free texture unit left for the trail pass.");
+        }
+
+        const disableOnMobile = options.disableOnMobile === undefined || options.disableOnMobile === true;
+        if (disableOnMobile && this.isMobile) {
+            const samplerName = options.name ?? "uTrail";
+            const texture = gl.createTexture();
+            gl.activeTexture(gl.TEXTURE0 + unit);
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            this.trailPlaceholder = {
+                texture,
+                unit,
+                samplerLocation: gl.getUniformLocation(mainProgram, samplerName),
+                resolutionLocation: gl.getUniformLocation(mainProgram, `${samplerName}Resolution`),
+            };
+            return;
+        }
+
+        const scale = options.size ? null : (options.scale ?? 0.25);
+        // Canvas-relative mode starts with a placeholder, fitTrailToCanvas sets the real size
+        const width = options.size ? Math.max(1, Math.round(options.size.x)) : 1;
+        const height = options.size ? Math.max(1, Math.round(options.size.y)) : 1;
+        const name = options.name ?? "uTrail";
+
+        const vertexShader = this.loadShader(gl, gl.VERTEX_SHADER, this.vertexSource);
+        const fragmentShader = this.loadShader(gl, gl.FRAGMENT_SHADER, this.trailFragmentSource);
+        const program = gl.createProgram();
+        gl.attachShader(program, vertexShader);
+        gl.attachShader(program, fragmentShader);
+        gl.bindAttribLocation(program, 0, "aVertexPosition");
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            throw new Error("Unable to link the trail program: " + gl.getProgramInfoLog(program));
+        }
+
+        const make = (format: TrailFormat) => {
+            const texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, format.internalFormat, width, height, 0, gl.RGBA, format.type, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+            const fbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+            const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+            return { texture, fbo, complete };
+        };
+
+        let format = this.pickTrailFormat();
+        let a = make(format);
+        if (format.float && !a.complete) {
+            gl.deleteTexture(a.texture);
+            gl.deleteFramebuffer(a.fbo);
+            format = { internalFormat: gl.RGBA, type: gl.UNSIGNED_BYTE, float: false };
+            a = make(format);
+        }
+        if (!format.float) {
+            console.warn("GlintCanvas: no float render target available. The trail falls back to 8 bit, its flow map (.ba) stays zero.");
+        }
+        const b = make(format);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        this.trailPass = {
+            name, width, height,
+            fade: options.fade ?? 2,
+            radius: options.radius ?? 40,
+            scale,
+            format,
+            program, vertexShader, fragmentShader,
+            textures: [a.texture, b.texture],
+            fbos: [a.fbo, b.fbo],
+            read: 0,
+            unit,
+            uniforms: {
+                prev: gl.getUniformLocation(program, "uPrev"),
+                resolution: gl.getUniformLocation(program, "uResolution"),
+                scale: gl.getUniformLocation(program, "uScale"),
+                mouse: gl.getUniformLocation(program, "uMouse"),
+                mouseOld: gl.getUniformLocation(program, "uMouseOld"),
+                mouseOlder: gl.getUniformLocation(program, "uMouseOlder"),
+                velocity: gl.getUniformLocation(program, "uVelocity"),
+                flowEnabled: gl.getUniformLocation(program, "uFlowEnabled"),
+                fade: gl.getUniformLocation(program, "uFade"),
+                radius: gl.getUniformLocation(program, "uRadius"),
+            },
+            samplerLocation: gl.getUniformLocation(mainProgram, name),
+            resolutionLocation: gl.getUniformLocation(mainProgram, `${name}Resolution`),
+        };
+        this.mousePrev.moveOutofBounds();
+        this.mousePrevPrev.moveOutofBounds();
     }
 
     /** Uploads the source right away when it is available, otherwise once it has loaded. */
@@ -877,6 +1187,39 @@ export class GlintCanvas {
             this.gl.uniform1i(slot.samplerLocation, slot.unit);
             this.gl.uniform2f(slot.resolutionLocation, slot.width, slot.height);
         }
+
+        const t = this.trailPass;
+        if (t) {
+            this.gl.activeTexture(this.gl.TEXTURE0 + t.unit);
+            this.gl.bindTexture(this.gl.TEXTURE_2D, t.textures[t.read]);
+            this.gl.uniform1i(t.samplerLocation, t.unit);
+            this.gl.uniform2f(t.resolutionLocation, t.width, t.height);
+        }
+
+        const placeholder = this.trailPlaceholder;
+        if (placeholder) {
+            this.gl.activeTexture(this.gl.TEXTURE0 + placeholder.unit);
+            this.gl.bindTexture(this.gl.TEXTURE_2D, placeholder.texture);
+            this.gl.uniform1i(placeholder.samplerLocation, placeholder.unit);
+            this.gl.uniform2f(placeholder.resolutionLocation, 1, 1);
+        }
+    }
+
+    private deleteTrail(): void {
+        if (!this.gl) return;
+        if (this.trailPlaceholder) {
+            this.gl.deleteTexture(this.trailPlaceholder.texture);
+            this.trailPlaceholder = null;
+        }
+
+        const t = this.trailPass;
+        if (!t) return;
+        t.textures.forEach(x => this.gl.deleteTexture(x));
+        t.fbos.forEach(x => this.gl.deleteFramebuffer(x));
+        this.gl.deleteProgram(t.program);
+        this.gl.deleteShader(t.vertexShader);
+        this.gl.deleteShader(t.fragmentShader);
+        this.trailPass = null;
     }
 
     private deleteTextures(): void {
@@ -941,4 +1284,153 @@ export class GlintCanvas {
                 }`;
     }
 
+    /** Trail shader in the same GLSL version as the main shader, so both can share the vertex source. */
+    private get trailFragmentSource(): string {
+        if (this.isGlsl3) {
+            return `#version 300 es
+                    precision highp float;
+                    uniform sampler2D uPrev;
+                    uniform vec3 uResolution;
+                    uniform vec2 uScale;
+                    uniform vec2 uMouse;
+                    uniform vec2 uMouseOld;
+                    uniform vec2 uMouseOlder;
+                    uniform vec2 uVelocity;
+                    uniform float uFlowEnabled;
+                    uniform float uFade;
+                    uniform float uRadius;
+
+                    out vec4 outColor;
+
+                    float distToSegment(vec2 p, vec2 a, vec2 b) {
+                        vec2 pa = p - a, ba = b - a;
+                        float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0., 1.);
+                        return length(pa - ba * h);
+                    }
+
+                    // Distance to the quadratic Bezier a -> c with control point b. Subdivided
+                    // instead of solved exactly: the closed form breaks down on straight moves.
+                    float distToCurve(vec2 p, vec2 a, vec2 b, vec2 c) {
+                        float d = 1e9;
+                        vec2 from = a;
+                        for (int i = 1; i <= 8; i++) {
+                            float t = float(i) / 8.;
+                            vec2 to = mix(mix(a, b, t), mix(b, c, t), t);
+                            d = min(d, distToSegment(p, from, to));
+                            from = to;
+                        }
+                        return d;
+                    }
+
+                    void main() {
+                        vec2 fragCoord = gl_FragCoord.xy / uScale.xy;
+                        vec2 uv = (fragCoord.xy / uResolution.xy - .5) * 2.;
+                        float aspect = uResolution.x / uResolution.y;
+                        uv.x *= aspect;
+
+                        vec2 mouse = (uMouse.xy / uScale.xy / uResolution.xy - .5) * 2.;
+                        mouse.x *= aspect;
+                        vec2 mouseOld = (uMouseOld.xy / uScale.xy / uResolution.xy - .5) * 2.;
+                        mouseOld.x *= aspect;
+                        vec2 mouseOlder = (uMouseOlder.xy / uScale.xy / uResolution.xy - .5) * 2.;
+                        mouseOlder.x *= aspect;
+                        float radius = uRadius / uScale.y / uResolution.y * 2.;
+
+                        vec2 curveStart = (mouseOlder + mouseOld) * .5;
+                        vec2 curveEnd = (mouseOld + mouse) * .5;
+
+                        vec4 last = texture(uPrev, gl_FragCoord.xy / uResolution.xy);
+
+                        // g holds the trail without the tip, only that is carried over to the next frame
+                        float prev = max(last.g - uFade, 0.);
+                        float curve = 1. - smoothstep(0., radius, distToCurve(uv, curveStart, mouseOld, curveEnd));
+                        float trail = max(prev, curve);
+
+                        // The curve ends half a segment behind the pointer. The straight tip closes that
+                        // gap for this frame only, baked in it would bring the corners back.
+                        float tip = 1. - smoothstep(0., radius, distToSegment(uv, curveEnd, mouse));
+
+                        // Flow map in ba: the pointer velocity, painted with the same brush and fading
+                        // back to zero. Signed, so it only exists on a float target.
+                        vec2 flow = last.ba;
+                        float flowLength = length(flow);
+                        flow *= max(flowLength - uFade, 0.) / max(flowLength, 1e-6);
+                        // A slow or resting pointer must not wipe out what is already there
+                        flow = mix(flow, uVelocity, curve * min(length(uVelocity) * 3., 1.));
+
+                        outColor = vec4(max(trail, tip), trail, flow * uFlowEnabled);
+                    }`;
+        }
+        return `precision highp float;
+                uniform sampler2D uPrev;
+                uniform vec3 uResolution;
+                uniform vec2 uScale;
+                uniform vec2 uMouse;
+                uniform vec2 uMouseOld;
+                uniform vec2 uMouseOlder;
+                uniform vec2 uVelocity;
+                uniform float uFlowEnabled;
+                uniform float uFade;
+                uniform float uRadius;
+
+                float distToSegment(vec2 p, vec2 a, vec2 b) {
+                    vec2 pa = p - a, ba = b - a;
+                    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0., 1.);
+                    return length(pa - ba * h);
+                }
+
+                // Distance to the quadratic Bezier a -> c with control point b. Subdivided
+                // instead of solved exactly: the closed form breaks down on straight moves.
+                float distToCurve(vec2 p, vec2 a, vec2 b, vec2 c) {
+                    float d = 1e9;
+                    vec2 from = a;
+                    for (int i = 1; i <= 8; i++) {
+                        float t = float(i) / 8.;
+                        vec2 to = mix(mix(a, b, t), mix(b, c, t), t);
+                        d = min(d, distToSegment(p, from, to));
+                        from = to;
+                    }
+                    return d;
+                }
+
+                void main() {
+                    vec2 fragCoord = gl_FragCoord.xy / uScale.xy;
+                    vec2 uv = (fragCoord.xy / uResolution.xy - .5) * 2.;
+                    float aspect = uResolution.x / uResolution.y;
+                    uv.x *= aspect;
+
+                    vec2 mouse = (uMouse.xy / uScale.xy / uResolution.xy - .5) * 2.;
+                    mouse.x *= aspect;
+                    vec2 mouseOld = (uMouseOld.xy / uScale.xy / uResolution.xy - .5) * 2.;
+                    mouseOld.x *= aspect;
+                    vec2 mouseOlder = (uMouseOlder.xy / uScale.xy / uResolution.xy - .5) * 2.;
+                    mouseOlder.x *= aspect;
+                    float radius = uRadius / uScale.y / uResolution.y * 2.;
+
+                    vec2 curveStart = (mouseOlder + mouseOld) * .5;
+                    vec2 curveEnd = (mouseOld + mouse) * .5;
+
+                    vec4 last = texture2D(uPrev, gl_FragCoord.xy / uResolution.xy);
+
+                    // g holds the trail without the tip, only that is carried over to the next frame
+                    float prev = max(last.g - uFade, 0.);
+                    float curve = 1. - smoothstep(0., radius, distToCurve(uv, curveStart, mouseOld, curveEnd));
+                    float trail = max(prev, curve);
+
+                    // The curve ends half a segment behind the pointer. The straight tip closes that
+                    // gap for this frame only, baked in it would bring the corners back.
+                    float tip = 1. - smoothstep(0., radius, distToSegment(uv, curveEnd, mouse));
+
+                    // Flow map in ba: the pointer velocity, painted with the same brush and fading
+                    // back to zero. Signed, so it only exists on a float target.
+                    vec2 flow = last.ba;
+                    float flowLength = length(flow);
+                    flow *= max(flowLength - uFade, 0.) / max(flowLength, 1e-6);
+                    // A slow or resting pointer must not wipe out what is already there
+                    flow = mix(flow, uVelocity, curve * min(length(uVelocity) * 3., 1.));
+
+                    gl_FragColor = vec4(max(trail, tip), trail, flow * uFlowEnabled);
+                }`;
+
+    }
 }

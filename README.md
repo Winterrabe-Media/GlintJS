@@ -13,6 +13,7 @@
 - **Click pulse** — animated ripple effect on click with easing control
 - **Custom uniforms** — pass any value from JavaScript directly into your shader
 - **Textures** — sample images in your shader, with the image size available for cover/contain fits
+- **Pointer trails** — a fading trail of the cursor as a texture, including a flow map of its movement
 - **Element backgrounds** — attach to any element, not just full-page canvases
 - **Auto-pause** — rendering stops when the canvas scrolls out of view
 - **Scale modifier** — adjust the shader coordinate space independently of canvas size
@@ -140,6 +141,8 @@ interface ICanvasOptions {
   uniforms?: Uniform[];
   /** Images to sample in the fragment shader */
   textures?: TextureOptions[];
+  /** Fading pointer trail as a texture, see "Trails" */
+  trail?: TrailOptions;
   /** Scale the shader coordinate space (default: Vector2(1, 1)) */
   scaleModifier?: Vector2;
   /** z-index applied to the canvas. Default is -1 */
@@ -256,6 +259,129 @@ Notes:
 * Images from another origin need CORS headers (`Access-Control-Allow-Origin`) on the image server. Without them the browser refuses to upload the image to WebGL.
 * WebGL 1 supports `"repeat"` and `"mirror"` only for power-of-two image sizes (256, 512, 1024, ...). Other sizes fall back to `"clamp"` with a console warning. Use `webglVersion: "webgl2"` or `"auto"` to lift that restriction.
 * Textures count against the device's texture unit limit (at least 8 per shader).
+
+## Trails
+
+With `trail` set, GlintJS paints the path of the pointer into a texture and lets it fade out over time. Your shader reads that texture like any other `sampler2D`. Use it for glowing cursor trails, grids that light up, or image distortion that follows the mouse.
+
+```typescript
+const canvas = new GlintCanvas({
+  element: document.querySelector("#glcanvas"),
+  fragmentSource: myShader,
+  trail: { fade: 1.5, radius: 50 },
+});
+```
+
+```glsl
+uniform sampler2D uTrail;
+uniform vec2 uTrailResolution; // trail texture size in texels
+
+void main() {
+    vec2 st = gl_FragCoord.xy / uResolution.xy;
+    float trail = texture2D(uTrail, st).r; // GLSL ES 3.00: texture(uTrail, st)
+    gl_FragColor = vec4(vec3(trail), 1.);
+}
+```
+
+### How it works
+
+Every frame GlintJS renders an extra pass before your shader: it takes the trail texture of the previous frame, fades it, and paints the pointer movement since the last frame on top with a soft round brush. The movement is drawn as a curve through the last pointer positions, so fast strokes stay round instead of turning into a polygon.
+
+The texture is smooth (linear filtering) and covers the whole canvas. By default it has a quarter of the canvas resolution and follows the canvas size. Resizing the canvas clears the trail, and so does scrolling the canvas out of view.
+
+### Channels
+
+| Channel | Content |
+|---|---|
+| `.r` | Trail intensity, 0.0 – 1.0. 1.0 under the pointer, fading to 0.0 |
+| `.ba` | Flow map: the pointer velocity that was painted at this spot, as a signed `vec2` |
+| `.g` | Internal, do not use |
+
+### Sampling
+
+The trail texture spans the canvas from 0 to 1, with the origin at the bottom left like `gl_FragCoord`:
+
+```glsl
+vec2 st = gl_FragCoord.xy / uResolution.xy;
+float trail = texture2D(uTrail, st).r;
+```
+
+Do not sample it with the centered, aspect-corrected `uv` of the minimal fragment shader. That `uv` runs from -1 to 1, a texture lookup needs 0 to 1. Convert it back first:
+
+```glsl
+vec2 st = (uv / vec2(aspect, 1.) * .5 + .5) * uScale;
+```
+
+The trail is always smooth. Effects like pixelation are done in your shader by choosing where to sample. For a grid, sample once at the center of each cell, and the whole cell gets one value:
+
+```glsl
+float gridSize = 10.;
+vec2 cellIndex = floor(uv * gridSize);
+
+vec2 cellCenter = (cellIndex + .5) / gridSize;
+vec2 st = (cellCenter / vec2(aspect, 1.) * .5 + .5) * uScale;
+float trail = texture2D(uTrail, st).r;
+```
+
+### Flow map
+
+`.ba` holds the direction and speed of the pointer where it passed. It is painted with the same brush and fades with the same `fade` as the trail.
+
+```glsl
+vec2 flow = texture2D(uTrail, st).ba;
+```
+
+* The values are signed: x is negative for movement to the left, y is negative for movement downwards. At rest the flow is exactly `vec2(0.)`.
+* The length is the speed, not normalized. 1.0 equals one canvas height per second, faster movement is capped at 1.0. Towards the edge of the brush and while fading the length gets smaller.
+* A pointer that rests or moves very slowly does not overwrite the flow that is already there.
+
+The typical use is to shift a texture lookup by the flow, which drags the image along with the pointer:
+
+```glsl
+vec2 flow = texture2D(uTrail, st).ba;
+vec3 color = texture2D(uTexture, st - flow * .1).rgb;
+```
+
+If you only need the direction, normalize it yourself and guard against the zero vector:
+
+```glsl
+float strength = length(flow);
+vec2 direction = strength > 1e-4 ? flow / strength : vec2(0.);
+```
+
+To look at the flow map while debugging, shift it into the visible range, since negative colors are black on screen:
+
+```glsl
+gl_FragColor = vec4(flow * .5 + .5, 0., 1.);
+```
+
+### Trail options
+
+```typescript
+interface TrailOptions {
+  /** Name of the sampler2D uniform. Default: "uTrail".
+   * The texture size is set as `<name>Resolution` (vec2) */
+  name?: string;
+  /** Texture size relative to the canvas. Default: 0.25 */
+  scale?: number;
+  /** Fixed texture size in texels instead of `scale` */
+  size?: Vector2;
+  /** Fade-out per second. 2 means the trail lives for about 0.5 s. Default: 2 */
+  fade?: number;
+  /** Brush radius in CSS pixels, falling off softly towards its edge. Default: 40 */
+  radius?: number;
+  /** Skip the trail on mobile devices. Default: true */
+  disableOnMobile?: boolean;
+}
+```
+
+Notes:
+
+* `fade` is the amount subtracted per second, so the lifetime is about `1 / fade` seconds. `0` never fades. Values above the frame rate (60 by default) all look the same: the trail is gone after a single frame.
+* With a fixed `size` whose aspect ratio differs from the canvas, the brush gets slightly oval. `scale` does not have that problem.
+* The trail is disabled on mobile devices by default. Swiping scrolls the page, so the browser stops reporting pointer movement and no real trail forms. Set `disableOnMobile: false` to render it anyway.
+* The flow map needs a float render target (`EXT_color_buffer_float` or `EXT_color_buffer_half_float` on WebGL 2, `OES_texture_half_float` on WebGL 1). Where the device has none, the trail falls back to an 8-bit texture: `.r` works as usual, `.ba` stays zero and a warning is logged.
+* The trail uses one texture unit in addition to your `textures`.
 
 ## API
 
