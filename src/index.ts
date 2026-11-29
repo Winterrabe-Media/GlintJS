@@ -8,6 +8,7 @@ import colorGradients from "./assets/shaders/color-gradients.glsl";
 import circleGlow from "./assets/shaders/circle-glow.glsl";
 import domainWarpingShader from "./assets/shaders/domain-warping-shader.glsl";
 import textureRipple from "./assets/shaders/texture-ripple.glsl";
+import grid from "./assets/shaders/grid.glsl";
 import textureImage from "./assets/images/example-texture-ripple.png";
 
 const shaders = {
@@ -19,7 +20,8 @@ const shaders = {
     circles,
     circleGlow,
     domainWarpingShader,
-    textureRipple
+    textureRipple,
+    grid
 };
 
 (function setupCopyButtons() {
@@ -233,4 +235,14 @@ const shaders = {
     });
     glintTexture.startRender();
 
+    const gridCanvas = document.querySelector(".grid-canvas") as HTMLCanvasElement;
+    const gridEffect = new GlintCanvas({
+        element: gridCanvas,
+        fragmentSource: grid,
+        webglVersion: "webgl2",
+        maxPixelRatio: 1,
+        trail: { fade: 1.75, radius: 40, }
+    });
+    gridEffect.startRender();
 })();
+
